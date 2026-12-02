@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS order_lines(
   name TEXT NOT NULL, price REAL NOT NULL, qty INTEGER NOT NULL);
 `);
 
+try { db.exec("ALTER TABLE order_lines ADD COLUMN product_id INTEGER"); } catch { /* column already exists */ }
+
 if (!db.prepare("SELECT 1 FROM products").get()) {
   const seed: [string, string, string, number, number, number][] = [
     ["Rolled oats", "Home Made Food", "700 g", 4.25, 40, 1],
@@ -58,7 +60,22 @@ app.use(express.json());
 const LIST_SQL = `SELECT l.id, p.name, p.supplier, l.required, l.qty, l.selected, p.price, p.stock
   FROM list_items l JOIN products p ON p.id = l.product_id WHERE l.removed = 0 ORDER BY l.id`;
 
-app.get("/api/list", (_q, r) => r.json(db.prepare(LIST_SQL).all()));
+app.get(["/api/list", "/api/grocery-list"], (_q, r) => r.json(db.prepare(LIST_SQL).all()));
+
+// "Grocery at a glance": COUNT and SUM done by the database
+app.get("/api/list/summary", (_q, r) => {
+  r.json(db.prepare(`SELECT COUNT(*) AS total,
+      COALESCE(SUM(CASE WHEN l.selected = 1 AND p.stock > 0 THEN 1 ELSE 0 END), 0) AS ticked,
+      COALESCE(SUM(CASE WHEN p.stock = 0 THEN 1 ELSE 0 END), 0) AS unavailable,
+      COALESCE(SUM(CASE WHEN l.selected = 1 AND p.stock > 0 THEN p.price * l.qty ELSE 0 END), 0) AS estimated
+    FROM list_items l JOIN products p ON p.id = l.product_id WHERE l.removed = 0`).get());
+});
+
+// Low-stock bell: list items that are unavailable or have only a few left
+app.get("/api/alerts", (_q, r) => {
+  r.json(db.prepare(`SELECT p.id, p.name, p.stock FROM products p
+    JOIN list_items l ON l.product_id = p.id WHERE l.removed = 0 AND p.stock <= 10 ORDER BY p.stock, p.name`).all());
+});
 
 app.patch("/api/list/:id", (q, r) => {
   const { qty, selected } = q.body;
@@ -90,6 +107,15 @@ app.post("/api/list", (q, r) => {
   if (!String(name ?? "").trim() || !String(required ?? "").trim()) return r.status(400).json({ error: "Name and amount are required" });
   if (!(Number(price) >= 0) || !(Number.isInteger(Number(stock)) && Number(stock) >= 0))
     return r.status(400).json({ error: "Price must be >= 0 and stock a whole number >= 0" });
+  const nm = String(name).trim();
+  const found = db.prepare("SELECT id FROM products WHERE lower(name) = lower(?)").get(nm) as { id: number } | undefined;
+  if (found) {   // same product name already exists: reuse it instead of creating a duplicate
+    const item = db.prepare("SELECT id, removed FROM list_items WHERE product_id = ?").get(found.id) as { id: number; removed: number } | undefined;
+    if (item && !item.removed) return r.status(400).json({ error: `${nm} is already on the list` });
+    if (item) db.prepare("UPDATE list_items SET removed = 0, required = ? WHERE id = ?").run(String(required).trim(), item.id);
+    else db.prepare("INSERT INTO list_items(product_id, required) VALUES(?,?)").run(found.id, String(required).trim());
+    return r.json({ ok: true });
+  }
   tx(() => {
     const id = db.prepare("INSERT INTO products(name,supplier,price,stock) VALUES(?,?,?,?)")
       .run(String(name).trim(), String(supplier || "Home Made Food"), Number(price), Number(stock)).lastInsertRowid;
@@ -109,6 +135,15 @@ app.post("/api/cart/add", (q, r) => {
 app.get("/api/cart", (_q, r) =>
   r.json(db.prepare(`SELECT p.id, p.name, p.price, c.qty, ROUND(p.price * c.qty, 2) AS total
     FROM cart_items c JOIN products p ON p.id = c.product_id`).all()));
+
+app.patch("/api/cart/:productId", (q, r) => {
+  const qty = q.body.qty;
+  if (!Number.isInteger(qty) || qty < 1 || qty > 99) return r.status(400).json({ error: "Quantity must be 1-99" });
+  const p = db.prepare("SELECT stock FROM products WHERE id = ?").get(q.params.productId) as { stock: number } | undefined;
+  if (!p || qty > p.stock) return r.status(400).json({ error: `Only ${p?.stock ?? 0} in stock` });
+  db.prepare("UPDATE cart_items SET qty = ? WHERE product_id = ?").run(qty, q.params.productId);
+  r.json({ ok: true });
+});
 
 app.delete("/api/cart/:productId", (q, r) => {
   db.prepare("DELETE FROM cart_items WHERE product_id = ?").run(q.params.productId);
@@ -132,7 +167,7 @@ app.post("/api/orders", (_q, r) => {
   tx(() => {
     const oid = db.prepare("INSERT INTO orders(total) VALUES(?)").run(total).lastInsertRowid;
     for (const i of cart) {
-      db.prepare("INSERT INTO order_lines(order_id, name, price, qty) VALUES(?,?,?,?)").run(oid, i.name, i.price, i.qty);
+      db.prepare("INSERT INTO order_lines(order_id, name, price, qty, product_id) VALUES(?,?,?,?,?)").run(oid, i.name, i.price, i.qty, i.id);
       db.prepare("UPDATE products SET stock = stock - ? WHERE id = ?").run(i.qty, i.id);
     }
     db.exec("DELETE FROM cart_items");
@@ -140,11 +175,52 @@ app.post("/api/orders", (_q, r) => {
   r.json({ ok: true });
 });
 
-app.get("/api/orders", (_q, r) => {
-  const orders = db.prepare("SELECT * FROM orders ORDER BY id DESC").all() as any[];
+app.get("/api/orders", (q, r) => {
+  const text = String(q.query.search ?? "").trim().toLowerCase();
+  const st = String(q.query.status ?? "all");
+  let orders = db.prepare("SELECT * FROM orders ORDER BY id DESC").all() as any[];
   for (const o of orders)
     o.lines = db.prepare("SELECT name, price, qty FROM order_lines WHERE order_id = ?").all(o.id);
+  orders = orders.filter(o => (st === "all" || o.status === st) &&
+    (!text || String(o.id).includes(text) || o.lines.some((l: any) => l.name.toLowerCase().includes(text))));
   r.json(orders);
+});
+
+// Dashboard cards
+app.get("/api/orders/summary", (_q, r) => {
+  const n = (sql: string) => (db.prepare(sql).get() as any).n as number;
+  r.json({
+    total: n("SELECT COUNT(*) AS n FROM orders"),
+    pending: n("SELECT COUNT(*) AS n FROM orders WHERE status IN ('placed','confirmed','packed')"),
+    delivered: n("SELECT COUNT(*) AS n FROM orders WHERE status = 'delivered'"),
+    spent: n("SELECT COALESCE(SUM(total), 0) AS n FROM orders WHERE status <> 'cancelled'"),
+  });
+});
+
+// Status workflow: placed -> confirmed -> packed -> delivered
+const NEXT_STATUS: Record<string, string> = { placed: "confirmed", confirmed: "packed", packed: "delivered" };
+app.post("/api/orders/:id/advance", (q, r) => {
+  const o = db.prepare("SELECT status FROM orders WHERE id = ?").get(q.params.id) as { status: string } | undefined;
+  if (!o) return r.status(404).json({ error: "Order not found" });
+  if (!NEXT_STATUS[o.status]) return r.status(400).json({ error: "This order cannot move forward" });
+  db.prepare("UPDATE orders SET status = ? WHERE id = ?").run(NEXT_STATUS[o.status], q.params.id);
+  r.json({ ok: true });
+});
+
+// Cancel (only Placed or Confirmed) and give the stock back
+app.post("/api/orders/:id/cancel", (q, r) => {
+  const o = db.prepare("SELECT status FROM orders WHERE id = ?").get(q.params.id) as { status: string } | undefined;
+  if (!o) return r.status(404).json({ error: "Order not found" });
+  if (!["placed", "confirmed"].includes(o.status))
+    return r.status(400).json({ error: "Only Placed or Confirmed orders can be cancelled" });
+  tx(() => {
+    const lines = db.prepare("SELECT product_id, qty FROM order_lines WHERE order_id = ?").all(q.params.id) as unknown as
+      { product_id: number | null; qty: number }[];
+    for (const l of lines)
+      if (l.product_id) db.prepare("UPDATE products SET stock = stock + ? WHERE id = ?").run(l.qty, l.product_id);
+    db.prepare("UPDATE orders SET status = 'cancelled' WHERE id = ?").run(q.params.id);
+  });
+  r.json({ ok: true });
 });
 
 app.get("/api/db", (_q, r) => {

@@ -19,12 +19,20 @@ async function api(url: string, method = "GET", body?: unknown) {
 const avail = (s: number): [string, string] =>
   s === 0 ? ["Unavailable", "bad"] : s <= 10 ? [`Only ${s} left`, "warn"] : ["In stock", "ok"];
 
+const NEXT_LABEL: Record<string, string> = { placed: "Confirm order", confirmed: "Mark packed", packed: "Mark delivered" };
+
 export default function App() {
   const [tab, setTab] = useState<"list" | "cart" | "orders" | "db">("list");
   const [items, setItems] = useState<Item[]>([]);
   const [cart, setCart] = useState<CartRow[]>([]);
   const [db, setDb] = useState<Db | null>(null);
   const [orders, setOrders] = useState<Order[]>([]);
+  const [summary, setSummary] = useState<any>({});
+  const [gl, setGl] = useState<any>({});
+  const [alerts, setAlerts] = useState<any[]>([]);
+  const [bell, setBell] = useState(false);
+  const [oq, setOq] = useState("");
+  const [ostatus, setOstatus] = useState("all");
   const [q, setQ] = useState("");
   const [filter, setFilter] = useState("all");
   const [err, setErr] = useState("");
@@ -32,10 +40,10 @@ export default function App() {
 
   const load = async () => {
     try {
-      setItems(await api("/list")); setCart(await api("/cart")); setDb(await api("/db")); setOrders(await api("/orders"));
+      setItems(await api("/list")); setCart(await api("/cart")); setDb(await api("/db")); setOrders(await api(`/orders?search=${encodeURIComponent(oq)}&status=${ostatus}`)); setSummary(await api("/orders/summary")); setGl(await api("/list/summary")); setAlerts(await api("/alerts"));
     } catch { setErr("Cannot reach the backend. Is 'npm run dev' running?"); }
   };
-  useEffect(() => { load(); }, []);
+  useEffect(() => { load(); }, [oq, ostatus]);
 
   const run = async (url: string, method?: string, body?: unknown, goCart = false) => {
     try { setErr(""); await api(url, method, body); await load(); if (goCart) setTab("cart"); }
@@ -43,8 +51,9 @@ export default function App() {
   };
 
   const shown = items.filter(i =>
-    i.name.toLowerCase().includes(q.toLowerCase()) &&
-    (filter === "all" || (filter === "unavailable" ? i.stock === 0 : filter === "low" ? i.stock > 0 && i.stock <= 10 : i.stock > 10)));
+    (i.name + " " + i.supplier).toLowerCase().includes(q.toLowerCase()) &&
+    (filter === "all" || (filter === "unavailable" ? i.stock === 0 : filter === "low" ? i.stock > 0 && i.stock <= 10
+      : filter === "ticked" ? !!i.selected : i.stock > 10)));
 
   const placeOrder = async () => {
     try { setErr(""); await api("/orders", "POST"); await load(); setTab("orders"); }
@@ -64,9 +73,20 @@ export default function App() {
     <>
       <nav>
         <b>H</b><strong>Home Made Food</strong><span className="sp" />
+        <span className="badge warn">{summary.pending ?? 0} pending orders</span>
+        <span style={{ position: "relative" }}>
+          <button className="btn" onClick={() => setBell(!bell)}>🔔 {alerts.length}</button>
+          {bell && (
+            <div className="info" style={{ position: "absolute", right: 0, top: 42, width: 270, zIndex: 5, boxShadow: "0 4px 14px #0003" }}>
+              <b>Stock alerts</b>
+              {alerts.length === 0 && <div>All items are well stocked.</div>}
+              {alerts.map(x => <div key={x.id}>{x.name}: {x.stock === 0 ? "Unavailable" : `Only ${x.stock} left`}</div>)}
+            </div>
+          )}
+        </span>
         <a className={tab === "list" ? "on" : ""} onClick={() => setTab("list")}>Grocery list</a>
         <a className={tab === "cart" ? "on" : ""} onClick={() => setTab("cart")}>Cart ({cart.length})</a>
-        <a className={tab === "orders" ? "on" : ""} onClick={() => setTab("orders")}>Orders ({orders.length})</a>
+        <a className={tab === "orders" ? "on" : ""} onClick={() => setTab("orders")}>Orders ({summary.total ?? 0})</a>
         <a className={tab === "db" ? "on" : ""} onClick={() => setTab("db")}>Database</a>
       </nav>
       <main>
@@ -83,13 +103,16 @@ export default function App() {
               <div className="tot">৳{total.toFixed(2)}</div>
             </div>
           </div>
-          <div className="bar" style={{ justifyContent: "flex-start", marginTop: 18 }}>
-            <input placeholder="Search ingredients..." value={q} onChange={e => setQ(e.target.value)}
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 12, marginTop: 18 }}>
+            {[{ l: "Total items", v: gl.total ?? 0 }, { l: "Ticked items", v: gl.ticked ?? 0 },
+              { l: "Unavailable", v: gl.unavailable ?? 0 }, { l: "Estimated total", v: `৳${Number(gl.estimated ?? 0).toFixed(2)}` }]
+              .map(c => <div key={c.l} className="info" style={{ margin: 0 }}><div className="sub">{c.l}</div><div className="tot">{c.v}</div></div>)}
+          </div>
+          <div className="bar" style={{ justifyContent: "flex-start", marginTop: 18, flexWrap: "wrap" }}>
+            <input placeholder="Search ingredient or supplier..." value={q} onChange={e => setQ(e.target.value)}
               style={{ padding: 8, border: "1px solid #ccc", borderRadius: 6, width: 260 }} />
-            <select value={filter} onChange={e => setFilter(e.target.value)} style={{ padding: 8, borderRadius: 6 }}>
-              <option value="all">All</option><option value="instock">In stock</option>
-              <option value="low">Low stock</option><option value="unavailable">Unavailable</option>
-            </select>
+            {[["all", "All"], ["instock", "In stock"], ["low", "Only few left"], ["unavailable", "Unavailable"], ["ticked", "Ticked"]]
+              .map(([k, label]) => <button key={k} className={`btn${filter === k ? " p" : ""}`} onClick={() => setFilter(k)}>{label}</button>)}
           </div>
           <table>
             <thead><tr><th>Select</th><th>Ingredient &amp; match</th><th>Required</th><th>Selected qty</th><th>Availability</th><th>Price</th><th>Actions</th></tr></thead>
@@ -138,7 +161,11 @@ export default function App() {
           <table>
             <thead><tr><th>Item</th><th>Price</th><th>Qty</th><th>Line total</th><th></th></tr></thead>
             <tbody>
-              {cart.map(c => <tr key={c.id}><td>{c.name}</td><td>৳{c.price.toFixed(2)}</td><td>{c.qty}</td><td>৳{c.total.toFixed(2)}</td><td><button className="link" onClick={() => run(`/cart/${c.id}`, "DELETE")}>Remove</button></td></tr>)}
+              {cart.map(c => <tr key={c.id}><td>{c.name}</td><td>৳{c.price.toFixed(2)}</td><td className="qty">
+                  <button onClick={() => c.qty > 1 && run(`/cart/${c.id}`, "PATCH", { qty: c.qty - 1 })}>−</button>
+                  {" "}{c.qty}{" "}
+                  <button onClick={() => run(`/cart/${c.id}`, "PATCH", { qty: c.qty + 1 })}>+</button>
+                </td><td>৳{c.total.toFixed(2)}</td><td><button className="link" onClick={() => run(`/cart/${c.id}`, "DELETE")}>Remove</button></td></tr>)}
               {cart.length === 0 && <tr><td colSpan={5}>Cart is empty.</td></tr>}
             </tbody>
           </table>
@@ -150,19 +177,35 @@ export default function App() {
         </>)}
 
         {tab === "orders" && (<>
-          <h1>Order history</h1>
-          <div className="sub">Orders placed from your cart. Saved in the orders and order_lines tables.</div>
+          <h1>Orders dashboard</h1>
+          <div className="sub">Track and manage the orders placed from your cart.</div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 12, marginTop: 16 }}>
+            {[{ l: "Total orders", v: summary.total ?? 0 }, { l: "Pending", v: summary.pending ?? 0 },
+              { l: "Delivered", v: summary.delivered ?? 0 }, { l: "Total spent", v: `৳${Number(summary.spent ?? 0).toFixed(2)}` }]
+              .map(c => <div key={c.l} className="info" style={{ margin: 0 }}><div className="sub">{c.l}</div><div className="tot">{c.v}</div></div>)}
+          </div>
+          <div className="bar" style={{ justifyContent: "flex-start", flexWrap: "wrap" }}>
+            <input placeholder="Search order # or item..." value={oq} onChange={e => setOq(e.target.value)}
+              style={{ padding: 8, border: "1px solid #ccc", borderRadius: 6, width: 240 }} />
+            {["all", "placed", "confirmed", "packed", "delivered", "cancelled"].map(s =>
+              <button key={s} className={`btn${ostatus === s ? " p" : ""}`} onClick={() => setOstatus(s)}>{s}</button>)}
+          </div>
           <table>
-            <thead><tr><th>Order</th><th>Placed at</th><th>Items</th><th>Total</th><th>Status</th></tr></thead>
+            <thead><tr><th>Order</th><th>Placed at</th><th>Items</th><th>Total</th><th>Status</th><th>Actions</th></tr></thead>
             <tbody>
               {orders.map(o => (
                 <tr key={o.id}>
                   <td><b>#{o.id}</b></td><td>{o.created_at}</td>
                   <td>{o.lines.map(l => `${l.name} ×${l.qty}`).join(", ")}</td>
-                  <td>৳{o.total.toFixed(2)}</td><td><span className="badge ok">{o.status}</span></td>
+                  <td>৳{o.total.toFixed(2)}</td>
+                  <td><span className={`badge ${o.status === "delivered" ? "ok" : o.status === "cancelled" ? "bad" : "warn"}`}>{o.status}</span></td>
+                  <td>
+                    {NEXT_LABEL[o.status] && <button className="btn p" onClick={() => run(`/orders/${o.id}/advance`, "POST")}>{NEXT_LABEL[o.status]}</button>}{" "}
+                    {["placed", "confirmed"].includes(o.status) && <button className="btn" onClick={() => run(`/orders/${o.id}/cancel`, "POST")}>Cancel</button>}
+                  </td>
                 </tr>
               ))}
-              {orders.length === 0 && <tr><td colSpan={5}>No orders yet.</td></tr>}
+              {orders.length === 0 && <tr><td colSpan={6}>No orders found.</td></tr>}
             </tbody>
           </table>
         </>)}
