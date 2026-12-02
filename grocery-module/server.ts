@@ -25,6 +25,15 @@ CREATE TABLE IF NOT EXISTS cart_items(
   product_id INTEGER PRIMARY KEY REFERENCES products(id), qty INTEGER NOT NULL);
 `);
 
+db.exec(`
+CREATE TABLE IF NOT EXISTS orders(
+  id INTEGER PRIMARY KEY, total REAL NOT NULL, status TEXT NOT NULL DEFAULT 'placed',
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS order_lines(
+  id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders(id),
+  name TEXT NOT NULL, price REAL NOT NULL, qty INTEGER NOT NULL);
+`);
+
 if (!db.prepare("SELECT 1 FROM products").get()) {
   const seed: [string, string, string, number, number, number][] = [
     ["Rolled oats", "Home Made Food", "700 g", 4.25, 40, 1],
@@ -111,9 +120,36 @@ app.delete("/api/cart", (_q, r) => {
   r.json({ ok: true });
 });
 
+// Feature: checkout. Cart -> saved order, stock reduced, cart cleared.
+app.post("/api/orders", (_q, r) => {
+  const cart = db.prepare(`SELECT p.id, p.name, p.price, p.stock, c.qty
+    FROM cart_items c JOIN products p ON p.id = c.product_id`).all() as unknown as
+    { id: number; name: string; price: number; stock: number; qty: number }[];
+  if (cart.length === 0) return r.status(400).json({ error: "Cart is empty" });
+  const short = cart.find(i => i.qty > i.stock);
+  if (short) return r.status(400).json({ error: `Not enough stock for ${short.name} (only ${short.stock} left)` });
+  const total = Math.round(cart.reduce((n, i) => n + i.price * i.qty, 0) * 100) / 100;
+  tx(() => {
+    const oid = db.prepare("INSERT INTO orders(total) VALUES(?)").run(total).lastInsertRowid;
+    for (const i of cart) {
+      db.prepare("INSERT INTO order_lines(order_id, name, price, qty) VALUES(?,?,?,?)").run(oid, i.name, i.price, i.qty);
+      db.prepare("UPDATE products SET stock = stock - ? WHERE id = ?").run(i.qty, i.id);
+    }
+    db.exec("DELETE FROM cart_items");
+  });
+  r.json({ ok: true });
+});
+
+app.get("/api/orders", (_q, r) => {
+  const orders = db.prepare("SELECT * FROM orders ORDER BY id DESC").all() as any[];
+  for (const o of orders)
+    o.lines = db.prepare("SELECT name, price, qty FROM order_lines WHERE order_id = ?").all(o.id);
+  r.json(orders);
+});
+
 app.get("/api/db", (_q, r) => {
   const tables: Record<string, unknown[]> = {};
-  for (const t of ["products", "list_items", "cart_items"]) tables[t] = db.prepare(`SELECT * FROM ${t}`).all();
+  for (const t of ["products", "list_items", "cart_items", "orders", "order_lines"]) tables[t] = db.prepare(`SELECT * FROM ${t}`).all();
   r.json({ path: DB_PATH, size: fs.statSync(DB_PATH).size, tables });
 });
 

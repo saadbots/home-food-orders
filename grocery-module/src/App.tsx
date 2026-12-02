@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 
 type Item = { id: number; name: string; supplier: string; required: string; qty: number; selected: number; price: number; stock: number };
 type CartRow = { id: number; name: string; price: number; qty: number; total: number };
+type Order = { id: number; total: number; status: string; created_at: string; lines: { name: string; price: number; qty: number }[] };
 type Db = { path: string; size: number; tables: Record<string, Record<string, unknown>[]> };
 
 async function api(url: string, method = "GET", body?: unknown) {
@@ -19,22 +20,34 @@ const avail = (s: number): [string, string] =>
   s === 0 ? ["Unavailable", "bad"] : s <= 10 ? [`Only ${s} left`, "warn"] : ["In stock", "ok"];
 
 export default function App() {
-  const [tab, setTab] = useState<"list" | "cart" | "db">("list");
+  const [tab, setTab] = useState<"list" | "cart" | "orders" | "db">("list");
   const [items, setItems] = useState<Item[]>([]);
   const [cart, setCart] = useState<CartRow[]>([]);
   const [db, setDb] = useState<Db | null>(null);
+  const [orders, setOrders] = useState<Order[]>([]);
+  const [q, setQ] = useState("");
+  const [filter, setFilter] = useState("all");
   const [err, setErr] = useState("");
   const [f, setF] = useState({ name: "", supplier: "", required: "", price: "", stock: "" });
 
   const load = async () => {
     try {
-      setItems(await api("/list")); setCart(await api("/cart")); setDb(await api("/db"));
+      setItems(await api("/list")); setCart(await api("/cart")); setDb(await api("/db")); setOrders(await api("/orders"));
     } catch { setErr("Cannot reach the backend. Is 'npm run dev' running?"); }
   };
   useEffect(() => { load(); }, []);
 
   const run = async (url: string, method?: string, body?: unknown, goCart = false) => {
     try { setErr(""); await api(url, method, body); await load(); if (goCart) setTab("cart"); }
+    catch (e) { setErr((e as Error).message); }
+  };
+
+  const shown = items.filter(i =>
+    i.name.toLowerCase().includes(q.toLowerCase()) &&
+    (filter === "all" || (filter === "unavailable" ? i.stock === 0 : filter === "low" ? i.stock > 0 && i.stock <= 10 : i.stock > 10)));
+
+  const placeOrder = async () => {
+    try { setErr(""); await api("/orders", "POST"); await load(); setTab("orders"); }
     catch (e) { setErr((e as Error).message); }
   };
 
@@ -53,6 +66,7 @@ export default function App() {
         <b>H</b><strong>Home Made Food</strong><span className="sp" />
         <a className={tab === "list" ? "on" : ""} onClick={() => setTab("list")}>Grocery list</a>
         <a className={tab === "cart" ? "on" : ""} onClick={() => setTab("cart")}>Cart ({cart.length})</a>
+        <a className={tab === "orders" ? "on" : ""} onClick={() => setTab("orders")}>Orders ({orders.length})</a>
         <a className={tab === "db" ? "on" : ""} onClick={() => setTab("db")}>Database</a>
       </nav>
       <main>
@@ -69,10 +83,18 @@ export default function App() {
               <div className="tot">৳{total.toFixed(2)}</div>
             </div>
           </div>
+          <div className="bar" style={{ justifyContent: "flex-start", marginTop: 18 }}>
+            <input placeholder="Search ingredients..." value={q} onChange={e => setQ(e.target.value)}
+              style={{ padding: 8, border: "1px solid #ccc", borderRadius: 6, width: 260 }} />
+            <select value={filter} onChange={e => setFilter(e.target.value)} style={{ padding: 8, borderRadius: 6 }}>
+              <option value="all">All</option><option value="instock">In stock</option>
+              <option value="low">Low stock</option><option value="unavailable">Unavailable</option>
+            </select>
+          </div>
           <table>
             <thead><tr><th>Select</th><th>Ingredient &amp; match</th><th>Required</th><th>Selected qty</th><th>Availability</th><th>Price</th><th>Actions</th></tr></thead>
             <tbody>
-              {items.map(i => {
+              {shown.map(i => {
                 const [label, css] = avail(i.stock);
                 return (
                   <tr key={i.id}>
@@ -122,8 +144,27 @@ export default function App() {
           </table>
           <div className="bar" style={{ alignItems: "center" }}>
             <button className="btn" onClick={() => run("/cart", "DELETE")}>Clear cart</button>
+            <button className="btn p" disabled={cart.length === 0} onClick={placeOrder}>Place order</button>
             <div className="tot">Total ৳{cartTotal.toFixed(2)}</div>
           </div>
+        </>)}
+
+        {tab === "orders" && (<>
+          <h1>Order history</h1>
+          <div className="sub">Orders placed from your cart. Saved in the orders and order_lines tables.</div>
+          <table>
+            <thead><tr><th>Order</th><th>Placed at</th><th>Items</th><th>Total</th><th>Status</th></tr></thead>
+            <tbody>
+              {orders.map(o => (
+                <tr key={o.id}>
+                  <td><b>#{o.id}</b></td><td>{o.created_at}</td>
+                  <td>{o.lines.map(l => `${l.name} ×${l.qty}`).join(", ")}</td>
+                  <td>৳{o.total.toFixed(2)}</td><td><span className="badge ok">{o.status}</span></td>
+                </tr>
+              ))}
+              {orders.length === 0 && <tr><td colSpan={5}>No orders yet.</td></tr>}
+            </tbody>
+          </table>
         </>)}
 
         {tab === "db" && db && (<>
