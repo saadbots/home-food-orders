@@ -64,3 +64,7 @@ orders_backup.json
 .env
 .env.*
 !.env.example
+# Private uploaded medical reports and local sqlite
+backend/media/
+backend/db.sqlite3
+
